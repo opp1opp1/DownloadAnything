@@ -69,6 +69,15 @@ def find_aria2() -> str | None:
 ARIA2 = find_aria2()
 
 
+def _bundled(name: str) -> str | None:
+    p = APP_DIR / "bin" / name
+    return str(p) if p.exists() else None
+
+
+FFMPEG_DIR = str(APP_DIR / "bin") if _bundled("ffmpeg.exe") else None  # else: whatever is on PATH
+NODE = _bundled("node.exe")
+
+
 def find_urls(text: str) -> list[str]:
     return [u.rstrip(".,)") for u in URL_RE.findall(text)]
 
@@ -149,7 +158,11 @@ def start_login(site: str) -> subprocess.Popen:
     Nothing here watches *who* logs in - the user, or a computer-use agent acting for them."""
     if site not in SITES:
         raise ValueError(f"unknown site {site!r}; choose from {list(SITES)}")
-    cmd = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, str(Path(__file__).resolve().parent / "app.py")]
+    if getattr(sys, "frozen", False):  # packaged: the GUI exe sits next to this one (the MCP exe is console-only)
+        gui = Path(sys.executable).parent / "DownloadAnything.exe"
+        cmd = [str(gui if gui.exists() else sys.executable)]
+    else:
+        cmd = [sys.executable, str(Path(__file__).resolve().parent / "app.py")]
     return subprocess.Popen(cmd + ["--login", site])
 
 
@@ -223,9 +236,12 @@ def login_window(site: str) -> None:
 def base_opts() -> dict:
     o = {
         "quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True, "windowsfilenames": True,
-        "js_runtimes": {"node": {}, "deno": {}},  # needed to avoid YouTube throttling
+        # a JS runtime is needed to avoid YouTube throttling
+        "js_runtimes": {"node": {"path": NODE}} if NODE else {"node": {}, "deno": {}},
         "concurrent_fragment_downloads": 4,
     }
+    if FFMPEG_DIR:
+        o["ffmpeg_location"] = FFMPEG_DIR
     cf = merged_cookie_file()
     if cf:
         o["cookiefile"] = cf
@@ -312,7 +328,10 @@ def download(group: dict, kind: str, choice: str, out_dir: str,
         size = sizes.get(int(m.group(1))) if m else (max(sizes.values()) if sizes else 0)
         if ARIA2 and (not size or size > ARIA_MIN_BYTES):
             o["external_downloader"] = {"http": ARIA2, "https": ARIA2}
-            o["external_downloader_args"] = {"aria2c": ["-x16", "-s16", "-k1M", "--quiet=true"]}
+            DATA_DIR.mkdir(parents=True, exist_ok=True)  # aria2 errors are invisible with --quiet, so keep a log
+            o["external_downloader_args"] = {"aria2c": ["-x16", "-s16", "-k1M", "--quiet=true",
+                                                        "--disable-ipv6=true",  # signed URLs are bound to our IPv4
+                                                        f"--log={DATA_DIR / 'aria2.log'}", "--log-level=warn"]}
     elif kind == "audio":
         o.update(format="ba[protocol=https]/ba/b", postprocessors=[
             {"key": "FFmpegExtractAudio", "preferredcodec": (choice or "MP3").lower(), "preferredquality": "192"}])
@@ -326,8 +345,16 @@ def download(group: dict, kind: str, choice: str, out_dir: str,
                  subtitleslangs=[lang], subtitlesformat="srt/best",
                  postprocessors=[{"key": "FFmpegSubtitlesConvertor", "format": "srt"}])
 
-    with yt_dlp.YoutubeDL(o) as ydl:
-        info = ydl.extract_info(group["url"], download=True)
+    for attempt in (1, 2):
+        try:
+            with yt_dlp.YoutubeDL(o) as ydl:
+                info = ydl.extract_info(group["url"], download=True)
+            break
+        except yt_dlp.utils.DownloadError as e:
+            # YouTube now and then answers 403 for a fresh signed URL; a second extraction gets a new one
+            if attempt == 2 or "403" not in str(e):
+                raise
+            time.sleep(1.5)
     if info and info.get("entries"):
         info = next((e for e in info["entries"] if e), info)
     reqs = (info or {}).get("requested_downloads") or []

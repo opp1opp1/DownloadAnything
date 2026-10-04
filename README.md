@@ -26,3 +26,16 @@ AI 沒有修改策略的工具；網址只接受支援的網站；檔案一律�
 ## 檔案
 - `core.py` 核心（擷取/下載/登入/設定），`app.py` GUI，`mcp_server.py` MCP
 - `bin/aria2c.exe` 大檔多連線加速（大於 8 MB 才用）
+
+## 打包成 exe
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\prepare_bin.ps1   # 把 aria2c / ffmpeg / node 複製到 bin\（不進版控）
+python -m pip install pyinstaller
+python -m PyInstaller --noconfirm DownloadAnything.spec
+```
+輸出 `dist\DownloadAnything\`：
+- `DownloadAnything.exe`：GUI（無主控台視窗）
+- `DownloadAnything-mcp.exe`：MCP 伺服器（`claude mcp add download-anything -- "<路徑>\DownloadAnything-mcp.exe"`）
+
+注意：ffmpeg(full) 與 aria2 為 GPL，對外散布時需附授權文字/原始碼取得方式。
