@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec.bak
+# big third-party binaries copied in by scripts/fetch_tools (aria2c / ffmpeg / node): not versioned
+bin/
+.venv/
