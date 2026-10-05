@@ -267,7 +267,9 @@ class App(tk.Tk):
         state = lambda s: self.msgs.put(("rowstate", (row, s)))  # noqa: E731
 
         def progress(p):
-            if p["phase"] == "downloading":
+            if p["phase"] == "preparing":
+                state("準備中…")
+            elif p["phase"] == "downloading":
                 state(f"下載中 {p['pct']:.0f}%" if p["pct"] is not None else "下載中")
                 spd, eta = p["speed"], p["eta"]
                 spd_s = f"{spd / 1048576:.1f} MB/s" if spd else "-"

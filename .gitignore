@@ -6,3 +6,4 @@ dist/
 # big third-party binaries copied in by scripts/fetch_tools (aria2c / ffmpeg / node): not versioned
 bin/
 .venv/
+dist-new/

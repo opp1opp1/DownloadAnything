@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Callable
@@ -267,7 +268,7 @@ def _describe(url: str, pidx, info: dict) -> dict:
         subs.setdefault(f"{lang} (自動)", (lang, True))
 
     return {
-        "url": url, "pidx": pidx,
+        "url": url, "pidx": pidx, "id": info.get("id"),
         "title": info.get("title") or url,
         "uploader": info.get("uploader") or info.get("channel") or "",
         "duration": info.get("duration"),
@@ -296,7 +297,7 @@ def extract(url: str, opts: dict | None = None) -> list[dict]:
 def download(group: dict, kind: str, choice: str, out_dir: str,
              on_progress: Callable[[dict], None] | None = None, opts: dict | None = None) -> str | None:
     """Download one item of a group from extract(). Returns the final file path (None if unknown).
-    on_progress receives {"phase": "downloading"|"processing", "pct": float|None, "speed": B/s|None, "eta": s|None}."""
+    on_progress receives {"phase": "preparing"|"downloading"|"processing", "pct": float|None, "speed": B/s|None, "eta": s|None}."""
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {KINDS}")
     out = Path(out_dir)
@@ -331,6 +332,7 @@ def download(group: dict, kind: str, choice: str, out_dir: str,
             DATA_DIR.mkdir(parents=True, exist_ok=True)  # aria2 errors are invisible with --quiet, so keep a log
             o["external_downloader_args"] = {"aria2c": ["-x16", "-s16", "-k1M", "--quiet=true",
                                                         "--disable-ipv6=true",  # signed URLs are bound to our IPv4
+                                                        "--auto-save-interval=1",  # control file feeds our progress bar
                                                         f"--log={DATA_DIR / 'aria2.log'}", "--log-level=warn"]}
     elif kind == "audio":
         o.update(format="ba[protocol=https]/ba/b", postprocessors=[
@@ -345,16 +347,24 @@ def download(group: dict, kind: str, choice: str, out_dir: str,
                  subtitleslangs=[lang], subtitlesformat="srt/best",
                  postprocessors=[{"key": "FFmpegSubtitlesConvertor", "format": "srt"}])
 
-    for attempt in (1, 2):
-        try:
-            with yt_dlp.YoutubeDL(o) as ydl:
-                info = ydl.extract_info(group["url"], download=True)
-            break
-        except yt_dlp.utils.DownloadError as e:
-            # YouTube now and then answers 403 for a fresh signed URL; a second extraction gets a new one
-            if attempt == 2 or "403" not in str(e):
-                raise
-            time.sleep(1.5)
+    if on_progress:
+        on_progress({"phase": "preparing", "pct": None, "speed": None, "eta": None})
+    stop = threading.Event()
+    if on_progress and "external_downloader" in o:  # yt-dlp reports no progress for external downloaders
+        threading.Thread(target=_watch_aria2, args=(out, group.get("id"), stop, on_progress), daemon=True).start()
+    try:
+        for attempt in (1, 2):
+            try:
+                with yt_dlp.YoutubeDL(o) as ydl:
+                    info = ydl.extract_info(group["url"], download=True)
+                break
+            except yt_dlp.utils.DownloadError as e:
+                # YouTube now and then answers 403 for a fresh signed URL; a second extraction gets a new one
+                if attempt == 2 or "403" not in str(e):
+                    raise
+                time.sleep(1.5)
+    finally:
+        stop.set()
     if info and info.get("entries"):
         info = next((e for e in info["entries"] if e), info)
     reqs = (info or {}).get("requested_downloads") or []
@@ -364,6 +374,42 @@ def download(group: dict, kind: str, choice: str, out_dir: str,
         found = [p for p in out.iterdir() if f"[{info.get('id')}]" in p.name and p.suffix.lower() in exts]
         path = str(max(found, key=lambda p: p.stat().st_mtime)) if found else None
     return path
+
+
+def _aria2_progress(path: Path) -> tuple[int, int] | None:
+    """(done_bytes, total_bytes) from an aria2 control file (.aria2), or None if unreadable.
+    Layout: ver(2) ext(4) hashlen(4) hash piece_len(4) total_len(8) upload_len(8) bitfield_len(4) bitfield."""
+    import struct
+    try:
+        b = path.read_bytes()
+        if len(b) < 14:
+            return None
+        hl = struct.unpack(">I", b[6:10])[0]
+        o = 10 + hl
+        piece, total = struct.unpack(">IQ", b[o:o + 12])
+        o += 12 + 8
+        blen = struct.unpack(">I", b[o:o + 4])[0]
+        bits = b[o + 4:o + 4 + blen]
+        done_pieces = sum(bin(x).count("1") for x in bits)
+        return min(done_pieces * piece, total), total
+    except Exception:  # noqa: BLE001  (file being rewritten, etc.)
+        return None
+
+
+def _watch_aria2(out: Path, vid: str | None, stop: threading.Event, on_progress: Callable[[dict], None]) -> None:
+    last = (time.time(), 0, None)
+    while not stop.wait(1.0):
+        # only this video's control files (an older interrupted download may have left others behind)
+        for f in (p for p in out.glob("*.aria2") if not vid or f"[{vid}]" in p.name):
+            r = _aria2_progress(f)
+            if not r or r[1] <= 0:
+                continue
+            done, total = r
+            now = time.time()
+            speed = (done - last[1]) / (now - last[0]) if last[2] == f.name and now > last[0] else None
+            last = (now, done, f.name)
+            eta = (total - done) / speed if speed and speed > 0 else None
+            on_progress({"phase": "downloading", "pct": done * 100 / total, "speed": speed, "eta": eta})
 
 
 def fmt_duration(sec) -> str:

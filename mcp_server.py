@@ -98,12 +98,15 @@ def _run_job(job_id: str, group: dict, kind: str, choice: str) -> None:
     job = _jobs[job_id]
 
     def progress(p):
-        job["state"] = "downloading" if p["phase"] == "downloading" else "processing"
+        job["state"] = p["phase"]  # preparing | downloading | processing
         if p["pct"] is not None:
             job["percent"] = round(p["pct"], 1)
+        if p["phase"] == "downloading":
+            job["speed_mb_s"] = round(p["speed"] / 1048576, 2) if p.get("speed") else None
+            job["eta_seconds"] = int(p["eta"]) if p.get("eta") is not None else None
 
     try:
-        job["state"] = "starting"
+        job["state"] = "preparing"
         job["path"] = core.download(group, kind, choice, core.load_settings()["out_dir"], progress)
         job["state"], job["percent"] = "done", 100.0
     except Exception as e:  # noqa: BLE001
@@ -150,8 +153,8 @@ async def download(url: str, ctx: Context, kind: str = "video", choice: str = ""
 
 @mcp.tool(annotations=READ_ONLY)
 def job_status(job_id: str) -> dict:
-    """State of a download: queued | starting | downloading | processing | done | failed, percent, and the
-    final file path when done."""
+    """State of a download: queued | preparing (resolving the stream, a few seconds) | downloading (with percent,
+    speed_mb_s, eta_seconds) | processing (merging/converting) | done | failed. When done, `path` is the file."""
     job = _jobs.get(job_id)
     return dict(job) if job else {"error": f"unknown job_id {job_id!r}"}
 
