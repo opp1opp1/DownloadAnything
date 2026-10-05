@@ -1,6 +1,6 @@
 # DownloadAnything
 
-貼上 YouTube / Bilibili / X / Facebook 連結 → 擷取 → 選擇影片/音訊/封面/字幕 → 下載。
+貼上 YouTube / Bilibili / X / Facebook / Threads（公開貼文） 連結 → 擷取 → 選擇影片/音訊/封面/字幕 → 下載。
 
 - GUI：`run.bat`（或 `python app.py`）
 - 需要登入的內容（X 敏感內容、私人 FB…）：GUI 底部「帳號登入」，會開真正的 Edge 視窗，支援 Google 等第三方登入。

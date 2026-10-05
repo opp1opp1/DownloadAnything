@@ -1,4 +1,4 @@
-"""DownloadAnything - paste links (YouTube / Bilibili / X / Facebook ...), extract, pick, download.
+"""DownloadAnything - paste links (YouTube / Bilibili / X / Facebook / Threads ...), extract, pick, download.
 
 Flow: paste links -> 擷取 -> every link expands into rows (video / audio / cover image /
 subtitles). Nothing downloads until you press a download button (unless you switch on 自動下載).

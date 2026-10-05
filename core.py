@@ -84,7 +84,13 @@ def find_urls(text: str) -> list[str]:
 
 
 SUPPORTED_HOSTS = ("youtube.com", "youtu.be", "bilibili.com", "b23.tv", "twitter.com", "x.com", "t.co",
-                   "facebook.com", "fb.watch", "fb.com")
+                   "facebook.com", "fb.watch", "fb.com", "threads.com", "threads.net")
+
+
+def is_threads(url: str) -> bool:
+    from urllib.parse import urlparse
+    host = (urlparse(url.strip()).hostname or "").lower()
+    return host in ("threads.com", "threads.net") or host.endswith((".threads.com", ".threads.net"))
 
 
 def is_supported(url: str) -> bool:
@@ -285,12 +291,148 @@ def _describe(url: str, pidx, info: dict) -> dict:
 def extract(url: str, opts: dict | None = None) -> list[dict]:
     """Look a link up without downloading. Returns one group per video (multi-video posts give several).
     Raises yt_dlp errors; use needs_login_hint(url, str(e)) to decide whether to ask for a login."""
+    if is_threads(url):
+        return _threads_extract(url)
     with yt_dlp.YoutubeDL(opts or base_opts()) as ydl:
         info = ydl.extract_info(url, download=False)
     entries = info.get("entries")
     if entries:
         return [_describe(url, i, e) for i, e in enumerate([e for e in entries if e], 1)]
     return [_describe(url, None, info)]
+
+
+# ---------------- Threads (no yt-dlp extractor exists) ----------------
+# A public post's page loads its own <video> elements, so: open the post in a throwaway headless Edge/Chrome
+# (own temp profile, no login), read the video URLs the page resolved, then download them with a plain GET.
+# Private posts ("not available to everyone") show no video and are reported as such.
+def _threads_page_videos(url: str, timeout: float = 25.0) -> dict:
+    import socket
+    import tempfile
+    import urllib.request
+
+    from websockets.sync.client import connect
+
+    exe = find_browser()
+    if not exe:
+        raise RuntimeError("Edge or Chrome is required to read Threads posts but was not found.")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    prof = tempfile.mkdtemp(prefix="da_threads_")
+    proc = subprocess.Popen([exe, "--headless=new", f"--remote-debugging-port={port}", "--remote-allow-origins=*",
+                             f"--user-data-dir={prof}", "--no-first-run", "--mute-audio", "about:blank"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        tabs = None
+        for _ in range(40):
+            time.sleep(0.5)
+            try:
+                tabs = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=2))
+                break
+            except Exception:  # noqa: BLE001
+                if proc.poll() is not None:
+                    raise RuntimeError("The browser exited unexpectedly.")
+        if not tabs:
+            raise RuntimeError("Could not start the headless browser.")
+        ws_url = next(t["webSocketDebuggerUrl"] for t in tabs if t["type"] == "page")
+        js = ("JSON.stringify({title: document.title, text: (document.body.innerText||'').slice(0,400),"
+              " videos: [...document.querySelectorAll('video')].map(v => ({src: v.currentSrc || v.src,"
+              " poster: v.poster, dur: v.duration, w: v.videoWidth, h: v.videoHeight}))})")
+        with connect(ws_url, max_size=None) as ws:
+            n = [0]
+
+            def call(method, **params):
+                n[0] += 1
+                i = n[0]
+                ws.send(json.dumps({"id": i, "method": method, "params": params}))
+                while True:
+                    r = json.loads(ws.recv(timeout=20))
+                    if r.get("id") == i:
+                        return r.get("result", {})
+            call("Page.enable")
+            call("Page.navigate", url=url)
+            end, seen_at, page = time.time() + timeout, None, {}
+            while time.time() < end:
+                time.sleep(1)
+                page = json.loads(call("Runtime.evaluate", expression=js, returnByValue=True)["result"].get("value") or "{}")
+                ready = [v for v in page.get("videos", []) if (v.get("src") or "").startswith("http")]
+                if ready:
+                    seen_at = seen_at or time.time()
+                    if time.time() - seen_at >= 2:  # let other videos of a carousel resolve too
+                        break
+            page["videos"] = [v for v in page.get("videos", []) if (v.get("src") or "").startswith("http")]
+            return page
+    finally:
+        proc.kill()
+        shutil.rmtree(prof, ignore_errors=True)
+
+
+def _threads_extract(url: str) -> list[dict]:
+    from urllib.parse import urlparse
+    page = _threads_page_videos(url)
+    vids = page.get("videos") or []
+    if not vids:
+        raise RuntimeError("No video found on this Threads post. It may not be public (login required), "
+                           "or it only contains images/text.")
+    parts = [x for x in urlparse(url).path.split("/") if x]
+    handle = parts[0] if parts else ""
+    post_id = parts[parts.index("post") + 1] if "post" in parts and parts.index("post") + 1 < len(parts) else "post"
+    caption = " ".join((page.get("title") or "").split())[:70]
+    groups = []
+    for i, v in enumerate(vids, 1):
+        dur = v.get("dur")
+        groups.append({
+            "url": url, "pidx": i if len(vids) > 1 else None, "id": post_id,
+            "title": f"{handle}: {caption}".strip(": "), "uploader": handle.lstrip("@"),
+            "duration": dur if isinstance(dur, (int, float)) and dur == dur and dur != float("inf") else None,
+            "sizes": {}, "subs": {},
+            "options": {"video": [f"{v['h']}p-MP4" if v.get("h") else "原始畫質-MP4"], "audio": [],
+                        "image": ["JPG"] if (v.get("poster") or "").startswith("http") else [], "sub": []},
+            "direct": {"video": v["src"], "image": v.get("poster"), "referer": url},
+        })
+    return groups
+
+
+def _safe_name(text: str, limit: int = 120) -> str:
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", text).strip(" .")[:limit] or "download"
+
+
+def _download_direct(group: dict, kind: str, out: Path, on_progress: Callable[[dict], None] | None) -> str:
+    """Plain streamed GET of a direct media URL (used for Threads)."""
+    import urllib.request
+
+    d = group["direct"]
+    src = d.get(kind)
+    if not src:
+        raise RuntimeError(f"This post has no downloadable '{kind}'.")
+    ext = ".jpg" if kind == "image" else ".mp4"
+    idx = f" {group['pidx']}" if group.get("pidx") else ""
+    path = out / f"{_safe_name(group['title'])} [{group['id']}]{idx}{ext}"
+    last_err = None
+    for attempt in (1, 2):
+        try:
+            req = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0", "Referer": d["referer"]})
+            with urllib.request.urlopen(req, timeout=30) as r, open(path, "wb") as f:
+                total = int(r.headers.get("Content-Length") or 0)
+                done, t0 = 0, time.time()
+                while chunk := r.read(256 * 1024):
+                    f.write(chunk)
+                    done += len(chunk)
+                    if on_progress:
+                        sp = done / max(time.time() - t0, 1e-3)
+                        on_progress({"phase": "downloading", "pct": done * 100 / total if total else None, "speed": sp,
+                                     "eta": (total - done) / sp if total and sp else None})
+            return str(path)
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            if attempt == 1 and "403" in str(e):  # signed URL expired: resolve a fresh one
+                fresh = _threads_extract(group["url"])
+                pick = next((g for g in fresh if g.get("pidx") == group.get("pidx")), fresh[0])
+                src = pick["direct"].get(kind) or src
+                continue
+            break
+    path.unlink(missing_ok=True)
+    raise RuntimeError(f"Download failed: {last_err}")
 
 
 # ---------------- download ----------------
@@ -302,6 +444,10 @@ def download(group: dict, kind: str, choice: str, out_dir: str,
         raise ValueError(f"kind must be one of {KINDS}")
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    if group.get("direct"):
+        if on_progress:
+            on_progress({"phase": "preparing", "pct": None, "speed": None, "eta": None})
+        return _download_direct(group, kind, out, on_progress)
 
     def hook(d):
         if not on_progress:

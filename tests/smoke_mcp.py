@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 import core  # noqa: E402
 
 URL = "https://www.youtube.com/watch?v=B3N315miwUw"  # ~15 MB at 480p: exercises aria2 + ffmpeg
+THREADS_URL = "https://www.threads.com/@chris/post/C-otkcqKKSz"
 OUT = os.path.join(tempfile.gettempdir(), "smoke_mcp_out")
 
 
@@ -65,6 +66,14 @@ async def main(server_cmd, server_args):
                     ok = st["state"] == "done" and st.get("path") and os.path.getsize(st["path"]) > 0
                     print(f"{kind}: {'OK' if ok else 'FAIL'}  states={states}  {st.get('error') or ''}")
                     failures += not ok
+                # Threads: someone else's public post, so it may disappear -> warn only, never fail the run
+                t = j(await s.call_tool("extract_link", {"url": THREADS_URL}))
+                if t.get("ok"):
+                    d = j(await s.call_tool("download", {"url": THREADS_URL, "kind": "video"}))
+                    st, states = await wait(s, d["job_id"]) if d.get("ok") else (d, [])
+                    print("threads (optional):", "OK" if st.get("state") == "done" else f"WARN {st.get('error') or st}")
+                else:
+                    print("threads (optional): WARN", t.get("error"))
     finally:
         core.save_settings(out_dir=old["out_dir"], download_policy=old["download_policy"])
         shutil.rmtree(OUT, ignore_errors=True)
