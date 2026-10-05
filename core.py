@@ -41,6 +41,8 @@ DEFAULT_SETTINGS = {
     "out_dir": str(Path.home() / "Downloads"),
     # MCP only: "auto" = AI downloads straight away; "confirm" = server asks the user first (MCP elicitation)
     "download_policy": "auto",
+    # True: prefer H.264 + AAC (plays everywhere, files ~2-3x bigger than AV1). False: yt-dlp default (AV1 first, smallest)
+    "prefer_compatible": True,
 }
 
 
@@ -469,6 +471,8 @@ def download(group: dict, kind: str, choice: str, out_dir: str,
         h = f"[height<={m.group(1)}]" if m else ""
         hp = "[protocol=https]"  # direct https streams can use aria2; HLS cannot
         o.update(format=f"bv*{h}{hp}+ba{hp}/bv*{h}+ba/b{h}/b", merge_output_format="mp4")
+        if load_settings()["prefer_compatible"]:  # same resolution: H.264 over HEVC/AV1, AAC over Opus
+            o["format_sort"] = ["res", "vcodec:h264", "acodec:aac"]
         # aria2's 16 connections beat YouTube's per-connection throttle on big files,
         # but are *slower* than the native downloader on small ones (measured), so gate by size.
         sizes = group.get("sizes") or {}

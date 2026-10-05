@@ -29,6 +29,7 @@ class App(tk.Tk):
         self.jobs: queue.Queue = queue.Queue()
         self.out_dir = tk.StringVar(value=core.load_settings()["out_dir"])
         self.auto = tk.BooleanVar(value=False)
+        self.compat = tk.BooleanVar(value=core.load_settings()["prefer_compatible"])
         self.ai_confirm = tk.BooleanVar(value=core.load_settings()["download_policy"] == "confirm")
         self.rows: list[dict] = []
         self.suggested: str | None = None
@@ -102,6 +103,8 @@ class App(tk.Tk):
         ttk.Button(foot, text="更改資料夾", command=self._pick_dir).pack(side="left")
         ttk.Button(foot, text="開啟資料夾", command=self._open_dir).pack(side="left", padx=6)
         ttk.Button(foot, text="帳號登入", command=self._open_accounts).pack(side="left", padx=(8, 0))
+        ttk.Checkbutton(foot, text="相容格式(H.264)", variable=self.compat,
+                        command=lambda: core.save_settings(prefer_compatible=self.compat.get())).pack(side="left", padx=(8, 0))
 
         self.status = ttk.Label(self, text="就緒")
         self.status.pack(anchor="w", padx=14, pady=(0, 6))
